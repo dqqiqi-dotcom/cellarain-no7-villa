@@ -28,6 +28,9 @@
 .shake{animation:shake .35s ease 2}
 
 .gate-card button.gate-toggle{align-self:flex-end;background:none;color:#d9c9a8;font-weight:400;font-size:13px;padding:2px 6px;min-height:28px;margin-top:-6px}
+.gate-bar-wrap{height:6px;border-radius:999px;background:rgba(246,241,231,.18);margin-top:12px;overflow:hidden}
+.gate-bar-wrap[hidden]{display:none}
+.gate-bar{height:100%;width:0;border-radius:999px;background:#d9c25a;transition:width .4s ease}
 .gate-status{min-height:22px;color:#e8dfc8;font-size:13.5px;margin-top:12px;line-height:1.6}
 .gate-fallback{margin-top:14px;display:flex;flex-direction:column;gap:10px}
 .gate-fallback[hidden]{display:none}
@@ -48,6 +51,7 @@
       <button type="submit" id="gateBtn">进入洋房</button>
     </form>
     <div class="gate-status" id="gateStatus" aria-live="polite"></div>
+    <div class="gate-bar-wrap" id="gateBarWrap" hidden><div class="gate-bar" id="gateBar"></div></div>
     <div class="gate-err" id="gateErr" aria-live="polite"></div>
     <div class="gate-fallback" id="gateFallback" hidden>
       <a id="gateBlobLink" href="#">点这里进入洋房</a>
@@ -63,18 +67,25 @@ setTimeout(function(){if(!window.__CR7_GATE_OK){var e=document.getElementById('g
 if(e)e.textContent='当前浏览器太旧，密码门没能启动。请复制正式链接，到 Safari / Chrome 里打开再输密码。';}},3000);
 </script>
 <script>
-/* 密码门（版本 2026-12-30-2）：门程序先挂载、点击立刻有反馈；
-   输对密码后才按需加载加密载荷（PBKDF2 派生密钥 + AES-GCM），代码不写明文密码。
-   解压优先原生 DecompressionStream，不支持时用内嵌 pako 纯 JS 兜底；
+/* 密码门（版本 2026-12-30-3）：门程序先挂载、点击立刻有反馈；
+   输对密码后才加载加密载荷（PBKDF2 由密码本身派生密钥 + AES-GCM，
+   代码里只有盐、IV 与密钥校验哈希，不写明文密码，校验哈希不能反推密钥）。
+   载荷分 10 片，多线路竞速下载：默认优先 jsDelivr / githack 等 CDN 线路，
+   不等本站（github.io）超时才换；某片 5 秒没下完自动加一条线路并行竞速，
+   8 秒无字节进展自动放弃该线路换源，单次尝试 15 秒超时；谁先下完用谁，
+   其余尝试立即中止。下过的分片存入 Cache API（不支持时用 IndexedDB，
+   带载荷版本号），第二次打开直接用缓存，版本变才重下。
+   解压优先原生 DecompressionStream，不支持时用内嵌 pako 兜底；
    渲染优先 Blob URL 跳转，跳不过去时给出手动链接与 document.write 备用方式。
    sessionStorage 只记带版本号的本会话密钥，旧版本密钥直接清除。 */
 window.__CR7_GATE_OK = true;
-var CR7_VERSION = '2026-12-30-2';
-var META = {"salt": "1OBrj3JrU5KB5nTWVQys2w==", "iv": "UWrsUXHIBfUkpW0/", "hash": "831cab29ddded610bf69aa733e8483a4262ed05710daee229c0c79ceef8f9a50", "parts": 10, "dataLength": 10870112, "partLength": 1200000};
-var MODE = 'parts'; /* 'parts' = 输对后动态加载 payload-*.js；'inline' = 载荷在本页后部脚本 */
+var CR7_VERSION = '2026-12-30-3';
+var META = {"salt": "J+MtKXmAJSWMakcegvvrzQ==", "iv": "HpoDCcro3gPrih4N", "keyHash": "5f0d3407f9537f4365f955e6dd93593be9ab14101937abdfa053fe8413e64ff5", "parts": 10, "dataLength": 5672012, "partLength": 567202, "filePrefix": "payload-v3-", "cacheId": "v3-5672012"};
+var MODE = 'parts'; /* 'parts' = 输对后多源竞速加载 payload-v3-*.js；'inline' = 载荷在本页后部脚本 */
 var attemptToken = 0;
 var manualBusy = false;
 var partsPromise = null;
+var partMemory = {}; /* 本页已下好的分片，重试时接着用，不从头下 */
 var lastBytes = null;
 var lastGz = null;
 var lastBlobUrl = null;
@@ -82,6 +93,14 @@ var lastBlobUrl = null;
 function $(id) { return document.getElementById(id); }
 function setStatus(msg) { var el = $('gateStatus'); if (el) el.textContent = msg || ''; }
 function setError(msg) { var el = $('gateErr'); if (el) el.textContent = msg || ''; }
+function setBar(frac) {
+  var wrap = $('gateBarWrap'), bar = $('gateBar');
+  if (!wrap || !bar) return;
+  if (frac === null || frac === undefined) { wrap.hidden = true; return; }
+  wrap.hidden = false;
+  var pct = Math.max(0, Math.min(100, Math.round(frac * 100)));
+  bar.style.width = pct + '%';
+}
 function gateError(code, msg) { var e = new Error(msg); e.code = code; return e; }
 function b64bytes(s) {
   var bin = atob(s), out = new Uint8Array(bin.length);
@@ -136,112 +155,441 @@ function expectedPartLength(i) {
   if (i < META.parts - 1) return META.partLength;
   return META.dataLength - META.partLength * (META.parts - 1);
 }
-function loadPartXHR(i, fresh) {
-  return new Promise(function (resolve, reject) {
-    var xhr = new XMLHttpRequest();
-    var url = 'payload-' + (i + 1) + '.js?v=' + CR7_VERSION + (fresh ? '&r=' + Date.now() : '');
-    xhr.open('GET', url, true);
-    xhr.timeout = 45000;
-    xhr.onload = function () {
-      if (xhr.status < 200 || xhr.status >= 300) {
-        reject(gateError('payload', 'HTTP ' + xhr.status)); return;
-      }
-      var text = xhr.responseText || '';
-      var a = text.indexOf('push("');
-      var b = text.lastIndexOf('")');
-      if (a < 0 || b <= a + 6) { reject(gateError('payload', 'bad part')); return; }
-      var data = text.substring(a + 6, b);
-      if (data.length !== expectedPartLength(i)) { reject(gateError('payload', 'part length mismatch')); return; }
-      resolve(data);
-    };
-    xhr.onerror = function () { var e = gateError('payload', 'network'); e.status0 = true; reject(e); };
-    xhr.ontimeout = function () { reject(gateError('payload', 'timeout')); };
-    xhr.send();
-  });
-}
-function loadPartScript(i, fresh) {
-  /* XHR 不可用（如本地 file:// 打开）时的顺序加载兜底 */
-  return new Promise(function (resolve, reject) {
-    var before = (window.__CR7_PARTS || []).length;
-    var s = document.createElement('script');
-    var timer = setTimeout(function () { cleanup(); reject(gateError('payload', 'timeout')); }, 45000);
-    function cleanup() { clearTimeout(timer); if (s.parentNode) s.parentNode.removeChild(s); }
-    s.onload = function () {
-      cleanup();
-      var parts = window.__CR7_PARTS || [];
-      if (parts.length !== before + 1 || typeof parts[before] !== 'string' ||
-          parts[before].length !== expectedPartLength(i)) {
-        reject(gateError('payload', 'bad part')); return;
-      }
-      resolve(parts[before]);
-    };
-    s.onerror = function () { cleanup(); reject(gateError('payload', 'network')); };
-    s.src = 'payload-' + (i + 1) + '.js?v=' + CR7_VERSION + (fresh ? '&r=' + Date.now() : '');
-    document.body.appendChild(s);
-  });
-}
-function loadParts(fresh) {
-  if (partsPromise && !fresh) return partsPromise;
-  var done = 0;
-  setStatus('密码正确，正在加载展厅数据（0/' + META.parts + '）…');
-  var jobs = [];
-  for (var i = 0; i < META.parts; i++) {
-    (function (idx) {
-      var job;
-      if (typeof XMLHttpRequest !== 'undefined') {
-        job = loadPartXHR(idx, fresh).catch(function (e) {
-          if (e && e.status0) {
-            window.__CR7_PARTS = window.__CR7_PARTS || [];
-            /* 脚本兜底须按序执行，串行链在下方处理；此处先标记 */
-            throw e;
-          }
-          throw e;
-        });
-      } else {
-        job = Promise.reject(gateError('payload', 'no xhr'));
-      }
-      jobs.push(job.then(function (data) {
-        done++;
-        setStatus('密码正确，正在加载展厅数据（' + done + '/' + META.parts + '）…');
-        return data;
-      }));
-    })(i);
+
+/* ---------- 多线路竞速下载 ---------- */
+var SOURCES = [
+  { id: 'jsdelivr', label: 'jsDelivr', prior: 3.0, bust: false,
+    url: function (n) { return 'https://cdn.jsdelivr.net/gh/dqqiqi-dotcom/cellarain-no7-villa@main/' + META.filePrefix + n + '.js'; } },
+  { id: 'githack', label: 'githack', prior: 2.6, bust: true,
+    url: function (n) { return 'https://raw.githack.com/dqqiqi-dotcom/cellarain-no7-villa/main/' + META.filePrefix + n + '.js'; } },
+  { id: 'origin', label: '本站', prior: 1.4, bust: true,
+    url: function (n) { return META.filePrefix + n + '.js'; } },
+  { id: 'statically', label: 'statically', prior: 1.1, bust: true,
+    url: function (n) { return 'https://cdn.statically.io/gh/dqqiqi-dotcom/cellarain-no7-villa@main/' + META.filePrefix + n + '.js'; } },
+  { id: 'raw', label: 'GitHub', prior: 0.6, bust: true,
+    url: function (n) { return 'https://raw.githubusercontent.com/dqqiqi-dotcom/cellarain-no7-villa/main/' + META.filePrefix + n + '.js'; } }
+];
+var sourceStats = {};
+(function initStats() {
+  for (var i = 0; i < SOURCES.length; i++) {
+    sourceStats[SOURCES[i].id] = { active: 0, score: SOURCES[i].prior, fails: 0, wins: 0 };
   }
-  partsPromise = Promise.all(jobs).then(function (parts) {
-    var joined = parts.join('');
-    if (joined.length !== META.dataLength) throw gateError('payload', 'data length mismatch');
-    return joined;
-  }).catch(function (e) {
-    partsPromise = null;
-    if (e && (e.status0 || e.message === 'no xhr')) {
-      /* XHR 通道不通：改走脚本顺序加载一遍 */
-      window.__CR7_PARTS = [];
-      var seq = Promise.resolve([]);
-      var collected = [];
-      for (var j = 0; j < META.parts; j++) {
-        (function (idx) {
-          seq = seq.then(function () {
-            return loadPartScript(idx, fresh).then(function (data) {
-              collected[idx] = data;
-              setStatus('密码正确，正在加载展厅数据（' + (idx + 1) + '/' + META.parts + '）…');
-            });
-          });
-        })(j);
-      }
-      partsPromise = seq.then(function () {
-        var joined = collected.join('');
-        if (joined.length !== META.dataLength) throw gateError('payload', 'data length mismatch');
-        return joined;
-      }).catch(function (e2) { partsPromise = null; throw e2; });
-      return partsPromise;
+})();
+function sourceScore(src) {
+  var st = sourceStats[src.id];
+  var s = st.score;
+  if (st.active >= 4) s *= 0.35; /* 同一线路并发太多就让给别的线路 */
+  else if (st.active >= 2) s *= 0.75;
+  return s;
+}
+function pickSource(part) {
+  var best = null, bestScore = -1;
+  for (var i = 0; i < SOURCES.length; i++) {
+    var src = SOURCES[i];
+    if (part.tried[src.id]) continue;
+    var s = sourceScore(src);
+    if (s > bestScore) { bestScore = s; best = src; }
+  }
+  return best;
+}
+function noteThroughput(src, bytes, ms) {
+  if (ms < 300 || bytes <= 0) return;
+  var kbps = bytes / ms; /* KB/s 量级 */
+  var st = sourceStats[src.id];
+  var sample = 0.6 + Math.min(4, kbps / 120);
+  st.score = st.score * 0.6 + sample * 0.4;
+}
+function parsePartText(text, i) {
+  var a = text.indexOf('push("');
+  var b = text.lastIndexOf('")');
+  if (a < 0 || b <= a + 6) return null;
+  var data = text.substring(a + 6, b);
+  if (data.length !== expectedPartLength(i)) return null;
+  return data;
+}
+
+/* ---------- 分片持久缓存（Cache API 优先，IndexedDB 兜底） ---------- */
+function cacheName() { return 'cr7-villa-' + META.cacheId; }
+function cacheKeyUrl(i) { return 'https://cellarain-no7.invalid/' + META.filePrefix + (i + 1) + '.js'; }
+function idbOpen() {
+  return new Promise(function (resolve, reject) {
+    var req = indexedDB.open('cr7-villa', 1);
+    req.onupgradeneeded = function () { req.result.createObjectStore('parts'); };
+    req.onsuccess = function () { resolve(req.result); };
+    req.onerror = function () { reject(req.error); };
+  });
+}
+function idbGet(i) {
+  return idbOpen().then(function (db) {
+    return new Promise(function (resolve) {
+      var tx = db.transaction('parts', 'readonly');
+      var req = tx.objectStore('parts').get(META.cacheId + '-' + (i + 1));
+      req.onsuccess = function () { resolve(typeof req.result === 'string' ? req.result : null); };
+      req.onerror = function () { resolve(null); };
+    });
+  }).catch(function () { return null; });
+}
+function idbPut(i, data) {
+  return idbOpen().then(function (db) {
+    return new Promise(function (resolve) {
+      var tx = db.transaction('parts', 'readwrite');
+      tx.objectStore('parts').put(data, META.cacheId + '-' + (i + 1));
+      tx.oncomplete = function () { resolve(); };
+      tx.onerror = function () { resolve(); };
+    });
+  }).catch(function () {});
+}
+function cacheGetPart(i) {
+  var p;
+  if (typeof caches !== 'undefined' && caches && caches.open) {
+    p = caches.open(cacheName()).then(function (cache) {
+      return cache.match(cacheKeyUrl(i));
+    }).then(function (resp) {
+      return resp ? resp.text() : null;
+    }).catch(function () { return null; });
+  } else if (typeof indexedDB !== 'undefined' && indexedDB) {
+    p = idbGet(i);
+  } else {
+    return Promise.resolve(null);
+  }
+  /* 缓存再慢也不能挡住下载：最多等 3 秒 */
+  return withTimeout(p, 3000).catch(function () { return null; }).then(function (data) {
+    return (typeof data === 'string' && data.length === expectedPartLength(i)) ? data : null;
+  });
+}
+function cachePutPart(i, data) {
+  try {
+    if (typeof caches !== 'undefined' && caches && caches.open && typeof Response !== 'undefined') {
+      caches.open(cacheName()).then(function (cache) {
+        return cache.put(cacheKeyUrl(i), new Response(data, { headers: { 'Content-Type': 'text/plain' } }));
+      }).catch(function () {});
+    } else if (typeof indexedDB !== 'undefined' && indexedDB) {
+      idbPut(i, data);
     }
-    throw e;
+  } catch (e) {}
+}
+function cleanupOldCaches() {
+  try {
+    if (typeof caches === 'undefined' || !caches || !caches.keys) return;
+    caches.keys().then(function (names) {
+      for (var i = 0; i < names.length; i++) {
+        if (names[i].indexOf('cr7-villa-') === 0 && names[i] !== cacheName()) caches.delete(names[i]);
+      }
+    }).catch(function () {});
+  } catch (e) {}
+}
+
+var scriptQueue = Promise.resolve();
+function loadPartScriptFrom(src, i, bust) {
+  /* XHR 通道全灭时的脚本加载兜底（串行，避免分片顺序对不上） */
+  var job = scriptQueue.then(function () {
+    return new Promise(function (resolve, reject) {
+      window.__CR7_PARTS = window.__CR7_PARTS || [];
+      var before = window.__CR7_PARTS.length;
+      var s = document.createElement('script');
+      var settled = false;
+      var timer = setTimeout(function () { finish(gateError('payload', 'timeout')); }, 15000);
+      function finish(err, data) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (s.parentNode) s.parentNode.removeChild(s);
+        if (err) reject(err); else resolve(data);
+      }
+      s.onload = function () {
+        var parts = window.__CR7_PARTS || [];
+        for (var k = before; k < parts.length; k++) {
+          if (typeof parts[k] === 'string' && parts[k].length === expectedPartLength(i)) {
+            finish(null, parts[k]); return;
+          }
+        }
+        finish(gateError('payload', 'bad part'));
+      };
+      s.onerror = function () { finish(gateError('payload', 'network')); };
+      s.src = src.url(i + 1) + (bust && src.bust ? '?r=' + Date.now() : '');
+      document.body.appendChild(s);
+    });
+  });
+  scriptQueue = job.catch(function () {});
+  return job;
+}
+
+function loadParts(bust) {
+  if (partsPromise) return partsPromise;
+  cleanupOldCaches();
+  var total = META.parts;
+  var startedAt = Date.now();
+  var results = [];
+  var doneCount = 0;
+  var cachedCount = 0;
+  var note = '';
+  var finished = false;
+  var cachePhaseDone = false;
+  var tickTimer = null;
+  var resolveAll, rejectAll;
+  partsPromise = new Promise(function (resolve, reject) { resolveAll = resolve; rejectAll = reject; });
+  partsPromise.catch(function () { partsPromise = null; });
+
+  var parts = [];
+  for (var i = 0; i < total; i++) {
+    parts.push({
+      idx: i, done: false, started: false, startedAt: 0,
+      tried: {}, triedLabels: [], attempts: [], round: 1,
+      bestLoaded: 0, scriptTried: false, waiting: false
+    });
+    results.push(null);
+  }
+
+  function downloadedEstimate() {
+    var sum = 0;
+    for (var k = 0; k < total; k++) {
+      sum += parts[k].done ? expectedPartLength(k) : Math.min(parts[k].bestLoaded, expectedPartLength(k));
+    }
+    return sum;
+  }
+  function updateProgress() {
+    if (finished) return;
+    var secs = Math.floor((Date.now() - startedAt) / 1000);
+    var mb = (downloadedEstimate() / 1048576).toFixed(1);
+    var totalMb = (META.dataLength / 1048576).toFixed(1);
+    var msg = '密码正确，正在加载展厅数据（' + doneCount + '/' + total + '）· 已下载约 ' +
+      mb + ' / ' + totalMb + ' MB · 已用 ' + secs + ' 秒';
+    if (cachedCount > 0 && doneCount < total) msg += ' · 其中 ' + cachedCount + ' 片来自缓存';
+    if (note) msg += ' · ' + note;
+    setStatus(msg);
+    setBar(Math.max(doneCount / total, downloadedEstimate() / META.dataLength));
+  }
+  function activePartCount() {
+    var n = 0;
+    for (var k = 0; k < total; k++) if (parts[k].started && !parts[k].done) n++;
+    return n;
+  }
+  function finishOk() {
+    if (finished) return;
+    finished = true;
+    if (tickTimer) clearInterval(tickTimer);
+    var joined = results.join('');
+    if (joined.length !== META.dataLength) {
+      setBar(null);
+      rejectAll(gateError('payload', 'data length mismatch'));
+      return;
+    }
+    updateProgressDone();
+    resolveAll(joined);
+  }
+  function updateProgressDone() {
+    var secs = Math.floor((Date.now() - startedAt) / 1000);
+    setStatus('展厅数据加载完成（' + total + '/' + total + '，用时 ' + secs + ' 秒），正在解密…');
+    setBar(1);
+  }
+  function finishFail(part) {
+    if (finished) return;
+    finished = true;
+    if (tickTimer) clearInterval(tickTimer);
+    setBar(null);
+    var e = gateError('payload', 'part ' + (part.idx + 1) + ' failed');
+    e.part = part.idx + 1;
+    e.triedLabels = part.triedLabels.slice();
+    rejectAll(e);
+  }
+  function partDone(part, data, fromCache) {
+    if (part.done || finished) return;
+    part.done = true;
+    results[part.idx] = data;
+    partMemory[part.idx] = data;
+    doneCount++;
+    if (fromCache) cachedCount++;
+    else cachePutPart(part.idx, data);
+    /* 中止该片其余竞速尝试 */
+    for (var k = 0; k < part.attempts.length; k++) {
+      var at = part.attempts[k];
+      if (!at.settled) {
+        at.settled = true;
+        sourceStats[at.src.id].active--;
+        try { if (at.xhr) at.xhr.abort(); } catch (e) {}
+      }
+    }
+    part.attempts = [];
+    updateProgress();
+    if (doneCount >= total) { finishOk(); return; }
+    if (cachePhaseDone) startPending();
+  }
+  function startPending() {
+    for (var k = 0; k < total && activePartCount() < 6; k++) {
+      if (!parts[k].started && !parts[k].done) startPart(parts[k]);
+    }
+  }
+  function startPart(part) {
+    part.started = true;
+    part.startedAt = Date.now();
+    var src = pickSource(part);
+    if (src) startAttempt(part, src);
+    else partFailedRound(part);
+  }
+  function startAttempt(part, src) {
+    if (part.done || finished) return;
+    part.tried[src.id] = true;
+    if (part.triedLabels.indexOf(src.label) < 0) part.triedLabels.push(src.label);
+    var st = sourceStats[src.id];
+    st.active++;
+    var attempt = {
+      src: src, xhr: null, settled: false,
+      startedAt: Date.now(), lastProgressAt: Date.now(), loaded: 0
+    };
+    part.attempts.push(attempt);
+    var url = src.url(part.idx + 1);
+    if ((bust || part.round > 1) && src.bust) url += '?r=' + Date.now();
+    var xhr;
+    try { xhr = new XMLHttpRequest(); } catch (e) { attemptFailed(part, attempt, 'no xhr'); return; }
+    attempt.xhr = xhr;
+    try {
+      xhr.open('GET', url, true);
+      xhr.timeout = 15000;
+    } catch (e) { attemptFailed(part, attempt, 'open failed'); return; }
+    xhr.onprogress = function (ev) {
+      if (attempt.settled) return;
+      attempt.lastProgressAt = Date.now();
+      var est;
+      if (ev && ev.total > 0) est = (ev.loaded / ev.total) * expectedPartLength(part.idx);
+      else est = (ev ? ev.loaded : 0) * 1.33;
+      attempt.loaded = est;
+      if (est > part.bestLoaded) part.bestLoaded = est;
+      noteThroughput(src, ev ? ev.loaded : 0, Date.now() - attempt.startedAt);
+      updateProgress();
+    };
+    xhr.onload = function () {
+      if (attempt.settled) return;
+      if (xhr.status < 200 || xhr.status >= 300) { attemptFailed(part, attempt, 'HTTP ' + xhr.status); return; }
+      var data = parsePartText(xhr.responseText || '', part.idx);
+      if (!data) { attemptFailed(part, attempt, 'bad part'); return; }
+      attempt.settled = true;
+      st.active--;
+      st.wins++;
+      noteThroughput(src, expectedPartLength(part.idx), Date.now() - attempt.startedAt);
+      partDone(part, data, false);
+    };
+    xhr.onerror = function () { attemptFailed(part, attempt, 'network'); };
+    xhr.ontimeout = function () { attemptFailed(part, attempt, 'timeout'); };
+    try { xhr.send(); } catch (e) { attemptFailed(part, attempt, 'send failed'); }
+  }
+  function attemptFailed(part, attempt, why) {
+    if (attempt.settled) return;
+    attempt.settled = true;
+    var st = sourceStats[attempt.src.id];
+    st.active--;
+    st.fails++;
+    st.score = Math.max(0.2, st.score * 0.45);
+    if (part.done || finished) return;
+    var anyActive = false;
+    for (var k = 0; k < part.attempts.length; k++) if (!part.attempts[k].settled) anyActive = true;
+    if (anyActive) { updateProgress(); return; }
+    var next = pickSource(part);
+    if (next) {
+      note = '第 ' + (part.idx + 1) + ' 片已换 ' + next.label + ' 线路';
+      startAttempt(part, next);
+      updateProgress();
+    } else {
+      partFailedRound(part);
+    }
+  }
+  function partFailedRound(part) {
+    if (part.done || finished || part.waiting) return;
+    if (part.round < 2) {
+      part.round++;
+      part.tried = {};
+      part.bestLoaded = 0;
+      part.waiting = true;
+      note = '第 ' + (part.idx + 1) + ' 片多条线路未通，正在重试';
+      updateProgress();
+      setTimeout(function () {
+        part.waiting = false;
+        if (part.done || finished) return;
+        var src = pickSource(part);
+        if (src) startAttempt(part, src);
+        else partFailedRound(part);
+      }, 800);
+      return;
+    }
+    if (!part.scriptTried) {
+      part.scriptTried = true;
+      part.waiting = true;
+      note = '第 ' + (part.idx + 1) + ' 片改用备用方式加载';
+      updateProgress();
+      var order = SOURCES.slice().sort(function (a, b) { return sourceScore(b) - sourceScore(a); });
+      var chain = Promise.reject(gateError('payload', 'start'));
+      order.forEach(function (src) {
+        chain = chain.catch(function () { return loadPartScriptFrom(src, part.idx, true); });
+      });
+      chain.then(function (data) {
+        part.waiting = false;
+        partDone(part, data, false);
+      }).catch(function () {
+        part.waiting = false;
+        finishFail(part);
+      });
+      return;
+    }
+    finishFail(part);
+  }
+  function tick() {
+    if (finished) return;
+    var now = Date.now();
+    for (var k = 0; k < total; k++) {
+      var part = parts[k];
+      if (!part.started || part.done || part.waiting) continue;
+      var active = [];
+      for (var j = 0; j < part.attempts.length; j++) {
+        if (!part.attempts[j].settled) active.push(part.attempts[j]);
+      }
+      /* 8 秒无字节进展：放弃该线路，自动换源 */
+      for (var a = 0; a < active.length; a++) {
+        var at = active[a];
+        if (now - at.startedAt > 8000 && now - at.lastProgressAt > 8000) {
+          note = '第 ' + (part.idx + 1) + ' 片在 ' + at.src.label + ' 线路无进展，已自动换线路';
+          try { if (at.xhr) at.xhr.abort(); } catch (e) {}
+          attemptFailed(part, at, 'stalled');
+        }
+      }
+      /* 竞速加码：5 秒没下完加一条线路，11 秒再加一条（不等超时） */
+      var stillActive = 0;
+      for (var b = 0; b < part.attempts.length; b++) if (!part.attempts[b].settled) stillActive++;
+      var age = now - part.startedAt;
+      if ((age > 5000 && stillActive === 1) || (age > 11000 && stillActive <= 2)) {
+        var src = pickSource(part);
+        if (src) {
+          note = '第 ' + (part.idx + 1) + ' 片较慢，已加 ' + src.label + ' 线路并行下载';
+          startAttempt(part, src);
+        }
+      }
+    }
+    updateProgress();
+  }
+
+  updateProgress();
+  tickTimer = setInterval(tick, 500);
+  /* 先查内存与持久缓存，命中的分片直接完成，其余才下载 */
+  var cacheJobs = [];
+  for (var c = 0; c < total; c++) {
+    (function (idx) {
+      if (typeof partMemory[idx] === 'string' && partMemory[idx].length === expectedPartLength(idx)) {
+        cacheJobs.push(Promise.resolve().then(function () { partDone(parts[idx], partMemory[idx], true); }));
+      } else {
+        cacheJobs.push(cacheGetPart(idx).then(function (data) {
+          if (data) partDone(parts[idx], data, true);
+        }));
+      }
+    })(c);
+  }
+  Promise.all(cacheJobs).then(function () {
+    cachePhaseDone = true;
+    if (!finished) { startPending(); updateProgress(); }
   });
   return partsPromise;
 }
-function getPayloadData(fresh) {
-  if (MODE === 'parts') return loadParts(fresh);
+function getPayloadData(bust) {
+  if (MODE === 'parts') return loadParts(bust);
   setStatus('密码正确，正在加载展厅数据…');
+  setBar(null);
   return waitFor(function () {
     var p = window.__CR7_PAYLOAD;
     return (p && typeof p.data === 'string' && p.data.length === META.dataLength) ? p.data : null;
@@ -283,10 +631,12 @@ function showFallback() {
   if (fb) fb.hidden = false;
   var link = $('gateBlobLink');
   if (link && lastBlobUrl) link.href = lastBlobUrl;
+  setBar(null);
   setStatus('已解密。若页面没有自动跳转，点下面「点这里进入洋房」；还不行就点「备用打开方式」。');
 }
 function renderBytes(bytes) {
   lastBytes = bytes;
+  setBar(null);
   setStatus('正在进入洋房…');
   try {
     var blob = new Blob([bytes], { type: 'text/html;charset=utf-8' });
@@ -304,9 +654,10 @@ function renderBytes(bytes) {
     showFallback();
   }
 }
-function renderWithKey(key, token, fresh) {
-  return getPayloadData(fresh).then(function (data) {
+function renderWithKey(key, token, bust) {
+  return getPayloadData(bust).then(function (data) {
     if (token !== attemptToken) throw gateError('cancelled', 'cancelled');
+    setBar(null);
     setStatus('正在解密…');
     return crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64bytes(META.iv) }, key, b64bytes(data))
       .catch(function () { throw gateError('decrypt', 'decrypt failed'); });
@@ -319,16 +670,27 @@ function renderWithKey(key, token, fresh) {
     renderBytes(bytes);
   });
 }
-function deriveKey(hex) {
-  return crypto.subtle.importKey('raw', utf8Bytes(hex), 'PBKDF2', false, ['deriveKey'])
+function deriveKey(pw) {
+  return crypto.subtle.importKey('raw', utf8Bytes(pw), 'PBKDF2', false, ['deriveKey'])
     .then(function (base) {
       return crypto.subtle.deriveKey(
         { name: 'PBKDF2', salt: b64bytes(META.salt), iterations: 210000, hash: 'SHA-256' },
         base, { name: 'AES-GCM', length: 256 }, true, ['decrypt']);
     });
 }
+function verifyKey(key) {
+  return crypto.subtle.exportKey('raw', key).then(function (rawKey) {
+    return crypto.subtle.digest('SHA-256', rawKey).then(function (digest) {
+      var hex = Array.prototype.map.call(new Uint8Array(digest), function (b) {
+        return ('0' + b.toString(16)).slice(-2);
+      }).join('');
+      return { ok: hex === META.keyHash, rawKey: rawKey };
+    });
+  });
+}
 function failWith(code, msg, retry) {
   var btn = $('gateBtn');
+  setBar(null);
   setStatus('');
   setError(msg);
   if (btn) { btn.disabled = false; btn.textContent = retry ? '重试进入' : '进入洋房'; }
@@ -342,8 +704,13 @@ function failWith(code, msg, retry) {
 function describeError(e, fromSession) {
   var code = e && e.code;
   if (code === 'payload') {
+    if (e && e.part) {
+      return '展厅数据第 ' + e.part + ' 片加载失败（已试 ' +
+        (e.triedLabels && e.triedLabels.length ? e.triedLabels.join('、') : '多条') +
+        ' 线路）。已下好的分片已缓存，点「重试进入」只补下缺的部分；多次失败请换个网络再试。';
+    }
     return '展厅数据加载失败（网络或缓存问题）。' +
-      (fromSession ? '请重新输入密码重试；' : '点「重试进入」再试；') +
+      (fromSession ? '请重新输入密码重试；' : '点「重试进入」再试，已下好的分片不用重下；') +
       '多次失败就刷新页面，或换个网络 / 浏览器。';
   }
   if (code === 'decrypt') {
@@ -361,7 +728,7 @@ function trySession() {
   var saved = null;
   try { saved = JSON.parse(raw); } catch (e) {}
   if (!saved || saved.v !== CR7_VERSION || !saved.k) {
-    /* 昨晚旧格式 / 旧版本密钥：直接清掉，正常显示密码门 */
+    /* 旧格式 / 旧版本密钥：直接清掉，正常显示密码门 */
     storageClear();
     setStatus('已清除旧会话，请重新输入密码。');
     return;
@@ -371,7 +738,7 @@ function trySession() {
   setStatus('正在恢复上次会话，加载展厅…');
   var attempt = crypto.subtle.importKey('raw', b64bytes(saved.k), { name: 'AES-GCM' }, false, ['decrypt'])
     .then(function (key) { return renderWithKey(key, token, false); });
-  withTimeout(attempt, 90000).catch(function (e) {
+  withTimeout(attempt, 240000).catch(function (e) {
     if (token !== attemptToken) return; /* 已被手动输入接管 */
     storageClear();
     if (e && e.code === 'cancelled') return;
@@ -403,21 +770,16 @@ function onSubmit(ev) {
     failWith('unsupported', unsupportedMsg(), false);
     return;
   }
-  var freshRetry = !!(btn && btn.getAttribute && btn.getAttribute('data-retry') === '1');
-  crypto.subtle.digest('SHA-256', utf8Bytes(pw)).then(function (digest) {
-    var hex = Array.prototype.map.call(new Uint8Array(digest), function (b) {
-      return ('0' + b.toString(16)).slice(-2);
-    }).join('');
-    if (hex !== META.hash) throw gateError('wrong', 'wrong password');
-    return deriveKey(hex);
+  var bust = !!(btn && btn.getAttribute && btn.getAttribute('data-retry') === '1');
+  deriveKey(pw).then(function (key) {
+    return verifyKey(key).then(function (v) {
+      if (!v.ok) throw gateError('wrong', 'wrong password');
+      storageSet(JSON.stringify({ v: CR7_VERSION, k: bytesB64(v.rawKey) }));
+      return key;
+    });
   }).then(function (key) {
     if (token !== attemptToken) throw gateError('cancelled', 'cancelled');
-    return crypto.subtle.exportKey('raw', key).then(function (rawKey) {
-      storageSet(JSON.stringify({ v: CR7_VERSION, k: bytesB64(rawKey) }));
-      return key;
-    }).catch(function () { return key; });
-  }).then(function (key) {
-    return renderWithKey(key, token, freshRetry);
+    return renderWithKey(key, token, bust);
   }).then(function () {
     done();
     if (btn && btn.setAttribute) btn.setAttribute('data-retry', '0');
@@ -468,7 +830,6 @@ function onSubmit(ev) {
   setTimeout(function () { if (input && input.focus) { try { input.focus(); } catch (e) {} } }, 80);
   trySession();
 })();
-
 </script>
 <script>
 /* pako 2.1.0 (MIT AND Zlib) 纯 JS gzip 解压兜底，内嵌以免旧浏览器不支持 DecompressionStream */
