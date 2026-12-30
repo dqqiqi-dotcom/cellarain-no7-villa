@@ -67,7 +67,7 @@ setTimeout(function(){if(!window.__CR7_GATE_OK){var e=document.getElementById('g
 if(e)e.textContent='当前浏览器太旧，密码门没能启动。请复制正式链接，到 Safari / Chrome 里打开再输密码。';}},3000);
 </script>
 <script>
-/* 密码门（版本 2026-12-30-3）：门程序先挂载、点击立刻有反馈；
+/* 密码门（版本 2026-12-30-4）：门程序先挂载、点击立刻有反馈；
    输对密码后才加载加密载荷（PBKDF2 由密码本身派生密钥 + AES-GCM，
    代码里只有盐、IV 与密钥校验哈希，不写明文密码，校验哈希不能反推密钥）。
    载荷分 10 片，多线路竞速下载：默认优先 jsDelivr / githack 等 CDN 线路，
@@ -79,9 +79,9 @@ if(e)e.textContent='当前浏览器太旧，密码门没能启动。请复制正
    渲染优先 Blob URL 跳转，跳不过去时给出手动链接与 document.write 备用方式。
    sessionStorage 只记带版本号的本会话密钥，旧版本密钥直接清除。 */
 window.__CR7_GATE_OK = true;
-var CR7_VERSION = '2026-12-30-3';
-var META = {"salt": "J+MtKXmAJSWMakcegvvrzQ==", "iv": "HpoDCcro3gPrih4N", "keyHash": "5f0d3407f9537f4365f955e6dd93593be9ab14101937abdfa053fe8413e64ff5", "parts": 10, "dataLength": 5672012, "partLength": 567202, "filePrefix": "payload-v3-", "cacheId": "v3-5672012"};
-var MODE = 'parts'; /* 'parts' = 输对后多源竞速加载 payload-v3-*.js；'inline' = 载荷在本页后部脚本 */
+var CR7_VERSION = '2026-12-30-4';
+var META = {"salt": "UTrH2ULyQh5zqIqx+Z00CQ==", "iv": "DbQ6CLZH8Yvtaz/n", "keyHash": "24f4f7845ac54c8b10ad851a3149a4e3cd73be8a5a946f9ad222c8fa63e13352", "parts": 10, "dataLength": 5707976, "partLength": 570798, "filePrefix": "payload-v4-", "cacheId": "v4-5707976"};
+var MODE = 'parts'; /* 'parts' = 输对后多源竞速加载 payload-v4-*.js；'inline' = 载荷在本页后部脚本 */
 var attemptToken = 0;
 var manualBusy = false;
 var partsPromise = null;
